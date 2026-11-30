@@ -13,6 +13,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import plotly.express as px
+import statsmodels.api as sm
 import streamlit as st
 from sklearn.ensemble import RandomForestRegressor, VotingRegressor
 from sklearn.inspection import permutation_importance
@@ -35,6 +36,9 @@ CAT_FACTORS_PATH = ROOT / "data" / "processed" / "category_factors.csv"  # ва�
 LIMITS_PATH = ROOT / "data" / "processed" / "scenario_limits.json"  # пределы сдвига для подбора, ноутбук 08
 BASELINE_PATH = ROOT / "data" / "processed" / "baseline_comparison.csv"  # простые оценки без факторов, ноутбук 09
 CONTRIB_PATH = ROOT / "data" / "processed" / "factor_contribution.csv"  # вклад факторов, ноутбук 09
+STEPWISE_PATH = ROOT / "data" / "processed" / "stepwise.csv"  # пошаговое добавление факторов, ноутбук 10
+PATH_SYSTEM_PATH = ROOT / "data" / "processed" / "path_system.csv"  # система уравнений, ноутбук 10
+EQUATION_SUMMARY_PATH = ROOT / "data" / "processed" / "equation_summary.json"  # итоги уравнения, ноутбук 10
 
 # Виды преступлений: название в интерфейсе → (ключ, столбец с уровнем на 100 тыс. жителей)
 CATEGORIES = {
@@ -168,7 +172,7 @@ def load_categories(version):
 # Если файлы данных обновились (например, после загрузки новой версии в репозиторий), запомненные
 # результаты (таблицы и обученные модели) очищаются: иначе приложение продолжило бы работать со старыми данными.
 DATA_FILES = [DATA_PATH, CAT_PATH, FEATURES_PATH, PARAMS_PATH, FINAL_PATH, CAT_COMPARE_PATH, CAT_FACTORS_PATH, LIMITS_PATH,
-              BASELINE_PATH, CONTRIB_PATH]
+              BASELINE_PATH, CONTRIB_PATH, STEPWISE_PATH, PATH_SYSTEM_PATH, EQUATION_SUMMARY_PATH]
 
 
 @st.cache_resource
@@ -976,6 +980,8 @@ with st.expander("Что делает приложение и как его чи
 - «Регион» — реальный уровень преступности в регионе по годам и оценка модели;
 - «Качество модели» — насколько точно выбранная модель угадывает спрятанные данные;
 - «Влияние факторов» — какие показатели важнее для модели и в какую сторону они тянут оценку;
+- «Уравнение и формулы» — многофакторное уравнение с коэффициентами, пошаговое построение модели, система
+  уравнений и формулы всех методов;
 - «Что, если» — как изменится оценка модели, если изменить показатели региона;
 - «Виды преступлений» — точность моделей и роль факторов для разных видов преступлений.
 
@@ -1017,8 +1023,9 @@ if st.session_state.get("tune_for") == (tuple(features), method, split_type, tar
                  "качество — «R² на тесте» выше.")
         st.dataframe(ru_table(st.session_state.tune_table.head(10)), hide_index=True, width="stretch")
 
-tab_compare, tab_region, tab_model, tab_factors, tab_whatif, tab_categories = st.tabs(
-    ["Сравнение методов", "Регион", "Качество модели", "Влияние факторов", "Что, если", "Виды преступлений"])
+tab_compare, tab_region, tab_model, tab_factors, tab_formula, tab_whatif, tab_categories = st.tabs(
+    ["Сравнение методов", "Регион", "Качество модели", "Влияние факторов", "Уравнение и формулы", "Что, если",
+     "Виды преступлений"])
 
 # ---------- Вкладка: сравнение методов ----------
 with tab_compare:
@@ -1221,6 +1228,181 @@ with tab_factors:
                    "в среднем изменилась оценка модели. Красный — оценка преступности растёт, зелёный — "
                    "снижается. Это связь при прочих равных внутри модели; причинность она не доказывает. "
                    "При низком R² на тесте выводы по этому графику ненадёжны.")
+
+# ---------- Вкладка: уравнение и формулы ----------
+@st.cache_data
+def linear_equation(features, split_type, target):
+    """Многофакторное уравнение МНК по обучающей части. Стандартные ошибки кластеризованы по регионам:
+    наблюдения одного региона за разные годы связаны, и обычные ошибки были бы занижены."""
+    tr, te = split_rows(split_type)
+    train, test = data.iloc[tr], data.iloc[te]
+    model = sm.OLS(train[target], sm.add_constant(train[list(features)])).fit(
+        cov_type="cluster", cov_kwds={"groups": train["region"]})
+    sd_y = train[target].std()
+    rows = [{"фактор": "свободный член b₀", "коэффициент": model.params["const"], "бета": np.nan,
+             "стандартная ошибка": model.bse["const"], "p-значение": model.pvalues["const"]}]
+    for f in features:
+        rows.append({"фактор": FEATURE_NAMES[f], "коэффициент": model.params[f],
+                     "бета": model.params[f] * train[f].std() / sd_y,
+                     "стандартная ошибка": model.bse[f], "p-значение": model.pvalues[f]})
+    table = pd.DataFrame(rows)
+    table["значим (p < 0,05)"] = np.where(table["p-значение"] < 0.05, "да", "нет")
+    r2_test = r2_score(test[target], model.predict(sm.add_constant(test[list(features)])))
+    return table, model.rsquared, r2_test
+
+
+@st.cache_data
+def load_equation_results(version):
+    """Готовые результаты ноутбука 10: пошаговое построение, система уравнений, итоги."""
+    return (pd.read_csv(STEPWISE_PATH), pd.read_csv(PATH_SYSTEM_PATH),
+            json.loads(EQUATION_SUMMARY_PATH.read_text(encoding="utf-8")))
+
+
+with tab_formula:
+    st.markdown("Здесь собраны формулы: многофакторное линейное уравнение с коэффициентами, пошаговое построение "
+                "модели, система уравнений для связанных факторов и формулы всех методов, которые используются в "
+                "приложении.")
+
+    # --- 1. Многофакторное уравнение ---
+    st.subheader("1. Многофакторное уравнение")
+    eq, r2_eq_tr, r2_eq_te = linear_equation(tuple(features), split_type, target)
+    st.latex(r"Y = b_0 + b_1 x_1 + b_2 x_2 + \dots + b_k x_k")
+    terms = [num(eq.loc[0, "коэффициент"], 1)]
+    for _, r in eq.iloc[1:].iterrows():
+        b = r["коэффициент"]
+        terms.append(f"{'−' if b < 0 else '+'} {num(abs(b), 2)}·[{r['фактор']}]")
+    st.markdown(f"Уравнение для показателя «{CATEGORY_PHRASE[category]}» на 100 тыс. жителей (обучающая часть, "
+                f"способ проверки «{split_type}»):\n\n**Y = " + " ".join(terms) + "**")
+    st.markdown(f"R² на обучающей части **{num(r2_eq_tr, 3)}**, на тестовой **{num(r2_eq_te, 3)}**. Линейное уравнение "
+                "наглядно, но объясняет заметно меньше различий, чем нелинейные методы (вкладка «Сравнение методов»).")
+    shown = eq.copy()
+    shown["p-значение"] = shown["p-значение"].map(lambda v: "< 0,001" if v < 0.001 else num(v, 3))
+    st.dataframe(ru_table(shown), hide_index=True, width="stretch")
+    st.caption("Коэффициент bⱼ — на сколько преступлений на 100 тыс. жителей в среднем выше уровень при значении "
+               "фактора на единицу больше, при прочих равных. Бета — тот же коэффициент в стандартных отклонениях: "
+               "по нему факторы можно сравнивать между собой. p-значение — вероятность получить такой коэффициент, "
+               "если связи на самом деле нет; фактор значим при p < 0,05. Стандартные ошибки учитывают, что строки "
+               "одного региона за разные годы связаны между собой (кластеризация по регионам).")
+
+    # --- 2–3. Пошаговое построение и система уравнений (готовые расчёты, все преступления) ---
+    stepwise, path, summary = load_equation_results(stamp(STEPWISE_PATH, PATH_SYSTEM_PATH, EQUATION_SUMMARY_PATH))
+    st.subheader("2. Пошаговое построение модели")
+    if category != "Все преступления" or not use_control:
+        st.info("Расчёт этого и следующего раздела выполнен заранее для всех преступлений и всех 8 факторов.")
+    sig = ", ".join(FEATURE_NAMES[f].split(",")[0].lower() for f in summary["significant"])
+    st.markdown(f"**Исключение незначимых факторов.** Из уравнения по одному убирается фактор с наибольшим "
+                f"p-значением, пока все оставшиеся не станут значимыми. Значимыми остаются "
+                f"{len(summary['significant'])}: {sig}. R² на тесте при этом снижается с {num(summary['r2_test_full'], 3)} до "
+                f"{num(summary['r2_test_reduced'], 3)}: незначимый в уравнении фактор всё равно добавляет точности. "
+                "Поэтому в методике решение об исключении принимается по изменению точности на проверочных данных.")
+    st.markdown("**Добавление факторов по одному.** Начинаем с одного самого полезного фактора и на каждом шаге "
+                "добавляем тот, который сильнее всего повышает точность (перекрёстная проверка внутри обучающей "
+                "части).")
+    fig = px.line(stepwise, x="шаг", y="R² на тесте", color="метод", markers=True, hover_data=["добавлен"],
+                  title="R² на тесте после каждого добавленного фактора")
+    fig.add_hline(y=0.85, line_dash="dash", line_color="grey", annotation_text="ориентир 0,85")
+    fig.update_layout(xaxis_title="число факторов", yaxis_range=[0, 1], legend_title="")
+    show(fig)
+    order = {m: " → ".join(g["добавлен"].str.split(",").str[0]) for m, g in stepwise.groupby("метод", sort=False)}
+    st.markdown("\n".join(f"- {m}: {o}" for m, o in order.items()))
+    hyb_steps = stepwise[stepwise["метод"] == "Гибридная модель"].reset_index(drop=True)
+    st.caption(f"У гибридной модели четырёх факторов хватает для R² = {num(hyb_steps.loc[3, 'R² на тесте'], 3)}, "
+               f"восемь дают {num(hyb_steps.loc[7, 'R² на тесте'], 3)}. Первыми выбираются показатели, которые у "
+               "региона почти не меняются по годам: по ним модель узнаёт регион. У линейной регрессии последние два "
+               "фактора почти ничего не добавляют.")
+
+    st.subheader("3. Система уравнений для связанных факторов")
+    st.markdown("Если один фактор зависит от другого, одно уравнение показывает только **прямую** связь при прочих "
+                "равных. Сильнее всего связаны безработица и доля бедных (r = 0,64), поэтому строится система из "
+                "двух уравнений:")
+    st.latex(r"\begin{cases} x_p = a_0 + a_1 x_u + a_2 x_w + \dots \\"
+             r" Y = b_0 + b_1 x_u + b_2 x_p + \dots \end{cases}"
+             r"\qquad c_u = b_1 + a_1 b_2")
+    st.caption("xᵤ — безработица, xₚ — доля бедных, x_w — зарплата к медиане, cᵤ — общая связь безработицы с уровнем "
+               "преступности. Первое уравнение объясняет долю "
+               "бедных, второе — уровень преступности. Связь фактора с преступностью складывается из прямой (b₁) и "
+               "связи через долю бедных (a₁·b₂).")
+    shown = path.drop(columns=["код"]).copy()
+    for c in ["p прямой", "p связи с долей бедных"]:
+        shown[c] = shown[c].map(lambda v: "< 0,001" if v < 0.001 else num(v, 3))
+    st.dataframe(ru_table(shown, 1), hide_index=True, width="stretch")
+    u = path.set_index("код").loc["unemployment"]
+    st.markdown(f"Прямая связь безработицы с уровнем преступности {num(u['прямая связь'], 0)} (незначима), связь через "
+                f"долю бедных {num(u['через долю бедных'], 0)}, общая {num(u['общая связь'], 0)}. Безработица связана "
+                "с преступностью через бедность: при одинаковой доле бедных её собственная связь не прослеживается. "
+                "Безработица и зарплата связаны слабо (r = −0,24), коэффициенты VIF всех факторов около 2.")
+
+    # --- 4. Формулы методов ---
+    st.subheader("4. Формулы методов")
+    st.markdown("Перед расчётом факторы приводятся к одному масштабу (кроме случайного леса): из значения вычитается "
+                "среднее и результат делится на стандартное отклонение, оба по обучающей части.")
+    st.latex(r"z_j = \frac{x_j - \bar{x}_j}{s_j}")
+    k_now, w_now = params.get("k", KNN_P["k"]), params.get("weights", KNN_P["weights"])
+    t_now, mf_now = params.get("trees", RF_P["trees"]), params.get("max_features", RF_P["max_features"])
+    a_now, d_now = params.get("alpha"), params.get("degree", DEFAULTS["Полиномиальная регрессия"]["degree"])
+    FORMULAS = {
+        "Линейная регрессия": (
+            [r"\hat{y} = b_0 + \sum_{j=1}^{k} b_j z_j", r"\min_{b} \sum_{i=1}^{n} (y_i - \hat{y}_i)^2"],
+            "Коэффициенты подбираются методом наименьших квадратов: сумма квадратов ошибок на обучающей части "
+            "минимальна."),
+        "Ridge": (
+            [r"\min_{b} \sum_{i=1}^{n} (y_i - \hat{y}_i)^2 + \alpha \sum_{j=1}^{k} b_j^2"],
+            "К сумме квадратов ошибок добавляется штраф за большие коэффициенты; α — сила штрафа"
+            + (f" (сейчас α = {num(a_now, 2)})." if method == "Ridge" and a_now else ".")),
+        "Lasso": (
+            [r"\min_{b} \frac{1}{2n} \sum_{i=1}^{n} (y_i - \hat{y}_i)^2 + \alpha \sum_{j=1}^{k} |b_j|"],
+            "Штраф по модулю коэффициентов может обнулить коэффициенты лишних факторов"
+            + (f" (сейчас α = {num(a_now, 2)})." if method == "Lasso" and a_now else ".")),
+        "ElasticNet": (
+            [r"\min_{b} \frac{1}{2n} \sum_{i=1}^{n} (y_i - \hat{y}_i)^2 + \alpha \rho \sum_{j} |b_j| "
+             r"+ \frac{\alpha (1-\rho)}{2} \sum_{j} b_j^2"],
+            f"Смесь двух штрафов; ρ — доля штрафа Lasso (ρ = {num(FINAL['ElasticNet']['l1_ratio'], 1)})"
+            + (f", сейчас α = {num(a_now, 2)}." if method == "ElasticNet" and a_now else ".")),
+        "Полиномиальная регрессия": (
+            [r"\hat{y} = b_0 + \sum_{j} b_j z_j + \sum_{j \le l} b_{jl} z_j z_l + \sum_{j \le l \le m} b_{jlm} z_j z_l z_m "
+             r"+ \dots"],
+            f"В уравнение добавляются степени и произведения факторов до степени d (сейчас d = {d_now}: "
+            f"{comb(len(features) + d_now, d_now) - 1} слагаемых). Новые признаки ещё раз масштабируются, "
+            "коэффициенты подбираются со штрафом Ridge."),
+        "k ближайших соседей (kNN)": (
+            [r"\hat{y}(x) = \frac{\sum_{i \in N_k(x)} w_i \, y_i}{\sum_{i \in N_k(x)} w_i}, \qquad "
+             r"w_i = \frac{1}{d(x, x_i)}, \qquad d(x, x_i) = \sqrt{\sum_{j} (z_j - z_{ij})^2}"],
+            f"N_k(x) — k строк обучающей части, ближайших по факторам (сейчас k = {k_now}); вес соседа обратно "
+            f"пропорционален расстоянию" + ("" if w_now == "distance" else " (сейчас веса равные: wᵢ = 1)") + "."),
+        "Случайный лес": (
+            [r"\hat{y}(x) = \frac{1}{T} \sum_{t=1}^{T} f_t(x)"],
+            f"Среднее T деревьев решений (сейчас T = {t_now}). Каждое дерево строится по случайной выборке строк с "
+            f"возвращением; при каждом разбиении выбирается лучший из случайной доли факторов (сейчас "
+            f"{num(mf_now, 2)}). Оценка дерева fₜ(x) — средний уровень в листе, куда попала строка."),
+        "Гибридная модель (лес + kNN)": (
+            [r"\hat{y}(x) = \frac{\hat{y}_{RF}(x) + \hat{y}_{kNN}(x)}{2}"],
+            "Среднее оценок случайного леса (RF) и метода k ближайших соседей (kNN) с формулами выше. У этих методов нет "
+            "одного уравнения с коэффициентами: оценка складывается из похожих строк обучающей части."),
+    }
+    main_f, main_note = FORMULAS[method]
+    st.markdown(f"**Выбранный метод: {method}.**")
+    for f in main_f:
+        st.latex(f)
+    st.caption(main_note)
+    with st.expander("Формулы всех методов"):
+        for name, (fs, note) in FORMULAS.items():
+            st.markdown(f"**{name}**")
+            for f in fs:
+                st.latex(f)
+            st.caption(note)
+    with st.expander("Формулы проверки качества, важности факторов и сценария"):
+        st.markdown("**Коэффициент детерминации и средняя ошибка** (по тестовой части, n строк):")
+        st.latex(r"R^2 = 1 - \frac{\sum_{i} (y_i - \hat{y}_i)^2}{\sum_{i} (y_i - \bar{y})^2}, \qquad "
+                 r"MAE = \frac{1}{n} \sum_{i} |y_i - \hat{y}_i|")
+        st.markdown("**Важность фактора j** — падение R² на тесте, если значения фактора перемешать между строками:")
+        st.latex(r"I_j = R^2 - R^2_{(j)}")
+        st.caption("R²₍ⱼ₎ — R² на тесте после того, как значения фактора j перемешаны между строками.")
+        st.markdown("**Сценарий «что, если»** — относительное изменение средней оценки по тестовой части, когда у всех "
+                    "строк факторы сдвинуты на заданные проценты (x′):")
+        st.latex(r"\Delta = \left( \frac{\sum_{i} \hat{f}(x_i')}{\sum_{i} \hat{f}(x_i)} - 1 \right) \cdot 100\%")
+        st.markdown("**Ожидаемый уровень для региона** — оценка модели, обученной без этого региона (5 групп "
+                    "регионов по очереди исключаются из обучения).")
+
 
 # ---------- Вкладка: сценарий «что, если» ----------
 with tab_whatif:

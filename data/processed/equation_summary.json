@@ -1,0 +1,17 @@
+{
+  "r2_train_full": 0.4712904350093664,
+  "r2_adj_full": 0.46523939563894423,
+  "r2_test_full": 0.4879376220680338,
+  "r2_train_reduced": 0.4293611313092025,
+  "r2_test_reduced": 0.3935197976919914,
+  "significant": [
+    "wage_rel",
+    "poverty",
+    "migration",
+    "higher_edu_share",
+    "unsolved_share"
+  ],
+  "r2_poverty_equation": 0.49072660707083415,
+  "regions_growth_2015": 74,
+  "regions_2015": 83
+}
